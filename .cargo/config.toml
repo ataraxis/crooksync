@@ -1,0 +1,7 @@
+# springbank (Synology DS423+) is x86_64; the static musl build needs no C toolchain
+# when linked with the rust-lld that ships with the toolchain.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[alias]
+nas = "build --release --target x86_64-unknown-linux-musl"
