@@ -1,9 +1,11 @@
 mod config;
+mod identity;
 
+use std::fs::File;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use config::Config;
@@ -34,6 +36,11 @@ enum Command {
         #[arg(help = LIBRARY_HELP)]
         b: Option<String>,
     },
+    /// Print the identity of single files, without reading or writing xattrs
+    Id {
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
 }
 
 const LIBRARY_HELP: &str =
@@ -57,9 +64,21 @@ fn run(cli: Cli) -> Result<()> {
     let libraries = match &cli.command {
         Command::Scan { library } => vec![library],
         Command::Dupes { a, b } => std::iter::once(a).chain(b).collect(),
+        Command::Id { files } => return print_identities(files, config.identity.sample_bytes),
     };
     for library in libraries {
         config.resolve(library)?;
     }
     bail!("scanning is not implemented yet");
+}
+
+fn print_identities(files: &[PathBuf], sample: u64) -> Result<()> {
+    for path in files {
+        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let size = file.metadata()?.len();
+        let id = identity::hash_file(&file, size, sample)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        println!("{id}  {}", path.display());
+    }
+    Ok(())
 }
