@@ -1,0 +1,32 @@
+# crooksync config. Looked up through --config, then $CROOKSYNC_CONFIG,
+# then ~/.config/crooksync/config.toml.
+#
+# Everything under [identity] and [scan] is optional; the values shown are
+# the defaults. Only [local] has to be configured.
+
+[identity]
+sample_bytes = 1048576
+
+[scan]
+jobs = 4
+extensions = ["mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "mpg", "webm",
+              "srt", "ass", "ssa", "sub", "idx", "sup"]
+ignore = ["**/@eaDir/**", "**/#recycle/**", "**/.crooksync-tmp-*"]
+
+# This machine's own library. On the command line it is always `local`.
+[local]
+roots = [
+  "/volume1/homes/dux/Multimedia/Movies (1080p)",
+  "/volume1/homes/dux/Multimedia/Movies (2160p)",
+  "/volume1/homes/dux/Multimedia/Movies (720p)",
+  "/volume1/homes/dux/Multimedia/Movies (SD)",
+  "/volume1/homes/dux/Multimedia/Series",
+]
+# The only folder under Drop that is scanned; skipped until it exists.
+inbox = "/volume1/homes/dux/Multimedia/Drop/crook"
+
+# Somebody else's library, named for the command line: `dupes local crook`.
+# A drive that is only mounted for a while needs no entry here; give its
+# path instead: `dupes local /volumeUSB2/usbshare`.
+[peer.crook]
+roots = ["/volumeUSB1/usbshare"]

@@ -4,8 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0.104"
 clap = { version = "4.6.9", features = ["derive"] }
+globset = "0.4.21"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
 
 [profile.release]
 strip = true
 lto = true
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+tempfile = "3.27.0"
