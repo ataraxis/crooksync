@@ -93,14 +93,15 @@ pub struct PeerConfig {
     pub roots: Vec<PathBuf>,
 }
 
-/// The folders one run will walk for a library.
+/// What a library named on the command line comes down to: a label and the
+/// folders one run will walk.
 #[derive(Debug, PartialEq)]
-pub struct ResolvedLibrary {
+pub struct LibrarySpec {
     /// `local`, a peer's name, or the absolute path of an unnamed library.
     pub name: String,
+    /// For the local library, the inbox follows the curated roots once it
+    /// exists on disk.
     pub roots: Vec<PathBuf>,
-    /// Present only for the local library, when its inbox exists on disk.
-    pub inbox: Option<PathBuf>,
 }
 
 impl Config {
@@ -154,26 +155,24 @@ impl Config {
     ///
     /// A root that is not a directory is an error, so an unmounted drive is
     /// never read as an empty library; a missing inbox is simply left out.
-    pub fn resolve(&self, library: &str) -> Result<ResolvedLibrary> {
-        let resolved = if library == LOCAL {
-            ResolvedLibrary {
+    pub fn resolve(&self, library: &str) -> Result<LibrarySpec> {
+        let spec = if library == LOCAL {
+            let inbox = self.local.inbox.iter().filter(|path| path.is_dir());
+            LibrarySpec {
                 name: LOCAL.to_string(),
-                roots: self.local.roots.clone(),
-                inbox: self.local.inbox.clone().filter(|path| path.is_dir()),
+                roots: self.local.roots.iter().chain(inbox).cloned().collect(),
             }
         } else if library.contains('/') {
             let root = std::path::absolute(library)
                 .with_context(|| format!("bad library path {library:?}"))?;
-            ResolvedLibrary {
+            LibrarySpec {
                 name: root.display().to_string(),
                 roots: vec![root],
-                inbox: None,
             }
         } else if let Some(peer) = self.peer.get(library) {
-            ResolvedLibrary {
+            LibrarySpec {
                 name: library.to_string(),
                 roots: peer.roots.clone(),
-                inbox: None,
             }
         } else {
             let mut known = vec![LOCAL];
@@ -183,16 +182,16 @@ impl Config {
                 known.join(", ")
             );
         };
-        for root in &resolved.roots {
+        for root in &spec.roots {
             if !root.is_dir() {
                 bail!(
                     "library {}: root {} is not a directory",
-                    resolved.name,
+                    spec.name,
                     root.display()
                 );
             }
         }
-        Ok(resolved)
+        Ok(spec)
     }
 }
 
@@ -299,27 +298,28 @@ mod tests {
 
         let local = config.resolve("local").unwrap();
         assert_eq!(local.name, "local");
-        assert_eq!(local.roots, vec![root.clone()]);
-        assert_eq!(local.inbox, None);
+        assert_eq!(local.roots, vec![root.clone()], "no inbox on disk yet");
         fs::create_dir(&inbox).unwrap();
-        assert_eq!(config.resolve("local").unwrap().inbox, Some(inbox.clone()));
+        assert_eq!(
+            config.resolve("local").unwrap().roots,
+            vec![root.clone(), inbox.clone()]
+        );
 
         let peer = config.resolve("a").unwrap();
         assert_eq!(
-            (peer.name.as_str(), &peer.roots, &peer.inbox),
-            ("a", &vec![root.clone()], &None)
+            (peer.name.as_str(), &peer.roots),
+            ("a", &vec![root.clone()])
         );
 
         // Anything with a slash is a folder: an unnamed library of one root.
         let path = config.resolve(inbox.to_str().unwrap()).unwrap();
         assert_eq!(path.name, inbox.to_str().unwrap());
         assert_eq!(path.roots, vec![inbox.clone()]);
-        assert_eq!(path.inbox, None);
         let relative = config.resolve("./src").unwrap();
         assert!(relative.roots[0].is_absolute());
         assert_eq!(relative.name, relative.roots[0].to_str().unwrap());
 
-        let msg = |r: Result<ResolvedLibrary>| format!("{:#}", r.unwrap_err());
+        let msg = |r: Result<LibrarySpec>| format!("{:#}", r.unwrap_err());
         assert!(msg(config.resolve("gone")).contains("is not a directory"));
         assert!(msg(config.resolve("/no/such/dir")).contains("is not a directory"));
         let unknown = msg(config.resolve("src"));

@@ -1,0 +1,309 @@
+//! A library on a path of this machine, whose files this process opens
+//! itself: the local folders, or a peer's drive plugged in here.
+
+use std::collections::HashSet;
+use std::fs::{File, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use globset::GlobSet;
+use rayon::prelude::*;
+use walkdir::WalkDir;
+
+use super::{FileRecord, Library, ScanOptions, ScanOutcome, ScanSummary};
+use crate::config::{Config, LibrarySpec};
+use crate::identity::{Identity, hash_file};
+use crate::meta::{FileStat, IdStore, XattrStore, xattr_self_test};
+
+pub struct MountedLibrary {
+    name: String,
+    roots: Vec<PathBuf>,
+    store: Box<dyn IdStore>,
+    sample: u64,
+    extensions: HashSet<String>,
+    ignore: GlobSet,
+}
+
+impl MountedLibrary {
+    pub fn new(spec: LibrarySpec, config: &Config) -> Result<Self> {
+        let sample = config.identity.sample_bytes;
+        Ok(Self {
+            name: spec.name,
+            roots: spec.roots,
+            store: Box::new(XattrStore { sample }),
+            sample,
+            extensions: config.scan.extensions.iter().cloned().collect(),
+            ignore: config.scan.ignore_set()?,
+        })
+    }
+
+    /// Whether a file at `relative` (below its root) is one the library
+    /// tracks: a listed extension, and no ignore pattern matching.
+    fn wanted(&self, relative: &Path) -> bool {
+        let listed = relative
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| self.extensions.contains(&ext.to_lowercase()));
+        listed && !self.ignore.is_match(relative)
+    }
+
+    /// Walks every root, in name order, and lists the files to look at. The
+    /// first path found for an inode is the one that gets an identity; any
+    /// later path to it is a link.
+    fn candidates(&self) -> Vec<Candidate<'_>> {
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for root in &self.roots {
+            for entry in WalkDir::new(root).sort_by_file_name() {
+                let candidate = match entry {
+                    Ok(entry) => {
+                        let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                        // Symlinks are not followed, so one never counts as
+                        // a regular file here.
+                        if !entry.file_type().is_file() || !self.wanted(relative) {
+                            continue;
+                        }
+                        let path = entry.path().to_path_buf();
+                        match entry.metadata() {
+                            Ok(meta) if meta.len() == 0 => continue,
+                            Ok(meta) if !seen.insert((meta.dev(), meta.ino())) => {
+                                Candidate::link(root, path, meta)
+                            }
+                            Ok(meta) => Candidate::file(root, path, meta),
+                            Err(err) => Candidate::failed(root, path, err.into()),
+                        }
+                    }
+                    // A folder that could not be listed, most often.
+                    Err(err) => {
+                        let path = err.path().unwrap_or(root).to_path_buf();
+                        Candidate::failed(root, path, err.into())
+                    }
+                };
+                found.push(candidate);
+            }
+        }
+        found
+    }
+
+    fn record(&self, candidate: &Candidate, outcome: ScanOutcome) -> FileRecord {
+        let relative = candidate.relative();
+        let meta = candidate.meta.as_ref();
+        FileRecord {
+            v: 1,
+            library: self.name.clone(),
+            root: candidate.root.display().to_string(),
+            path: relative.display().to_string(),
+            size: meta.map_or(0, Metadata::len),
+            mtime: meta.map_or(0, MetadataExt::mtime),
+            dev: meta.map_or(0, MetadataExt::dev),
+            ino: meta.map_or(0, MetadataExt::ino),
+            id: None,
+            outcome,
+            error: None,
+        }
+    }
+
+    /// Turns one candidate into its record, hashing the file if nothing
+    /// valid is stored for it.
+    fn examine(&self, candidate: &Candidate, opts: &ScanOptions) -> (FileRecord, ScanSummary) {
+        let mut summary = ScanSummary::default();
+        let failed = |outcome, message: String| FileRecord {
+            error: Some(message),
+            ..self.record(candidate, outcome)
+        };
+
+        let record = match (&candidate.kind, &candidate.meta) {
+            (Kind::Failed(message), _) => failed(ScanOutcome::Error, message.clone()),
+            (_, None) => failed(ScanOutcome::Error, "no metadata".to_string()),
+            // A record's path is text. Lossy conversion would name a file
+            // that does not exist, so such a file is reported, not scanned.
+            _ if candidate.relative().to_str().is_none() => failed(
+                ScanOutcome::Error,
+                "file name is not valid UTF-8".to_string(),
+            ),
+            (Kind::Link, _) => self.record(candidate, ScanOutcome::Link),
+            (Kind::File, Some(meta)) => {
+                let relative = candidate.relative();
+                let stat = FileStat {
+                    path: &candidate.path,
+                    relative,
+                    size: meta.len(),
+                    mtime: meta.mtime(),
+                };
+                let stored = if opts.rehash {
+                    None
+                } else {
+                    self.store.get(&stat)
+                };
+                match stored {
+                    Some(id) => FileRecord {
+                        id: Some(id),
+                        ..self.record(candidate, ScanOutcome::Cached)
+                    },
+                    None => match self.hash(&stat, meta) {
+                        Ok(id) => {
+                            if !opts.read_only
+                                && let Err(err) = self.store.put(&stat, &id)
+                            {
+                                summary.store_failures += 1;
+                                eprintln!(
+                                    "crooksync: warning: cannot store the identity of {}: {err}",
+                                    candidate.path.display()
+                                );
+                            }
+                            FileRecord {
+                                id: Some(id),
+                                ..self.record(candidate, ScanOutcome::Hashed)
+                            }
+                        }
+                        Err(Unhashed::Changed) => failed(
+                            ScanOutcome::Unstable,
+                            "size or mtime changed while hashing".to_string(),
+                        ),
+                        Err(Unhashed::Io(err)) => failed(ScanOutcome::Error, err.to_string()),
+                    },
+                }
+            }
+        };
+
+        match record.outcome {
+            ScanOutcome::Cached => summary.cached += 1,
+            ScanOutcome::Hashed => summary.hashed += 1,
+            ScanOutcome::Link => summary.links += 1,
+            ScanOutcome::Unstable => summary.unstable += 1,
+            ScanOutcome::Error => summary.errors += 1,
+        }
+        (record, summary)
+    }
+
+    /// Hashes a file, then checks it is still the file that was measured
+    /// before hashing: a file being written to has no identity yet.
+    fn hash(&self, stat: &FileStat, before: &Metadata) -> Result<Identity, Unhashed> {
+        let file = File::open(stat.path)?;
+        let id = match hash_file(&file, stat.size, self.sample) {
+            Ok(id) => id,
+            // Shorter than it was a moment ago.
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(Unhashed::Changed);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let after = file.metadata()?;
+        let unchanged = after.len() == before.len()
+            && after.mtime() == before.mtime()
+            && after.mtime_nsec() == before.mtime_nsec();
+        if unchanged {
+            Ok(id)
+        } else {
+            Err(Unhashed::Changed)
+        }
+    }
+}
+
+impl Library for MountedLibrary {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check(&self, opts: &ScanOptions) -> Result<()> {
+        for root in &self.roots {
+            if !root.is_dir() {
+                bail!(
+                    "library {}: root {} is not a directory",
+                    self.name,
+                    root.display()
+                );
+            }
+            if !opts.read_only {
+                xattr_self_test(root).with_context(|| {
+                    format!(
+                        "library {}: {} cannot hold extended attributes, so identities cannot be stored there (use --read-only to scan without storing them)",
+                        self.name,
+                        root.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan(&self, opts: &ScanOptions, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary> {
+        let candidates = self.candidates();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.jobs)
+            .build()
+            .context("cannot start the scan threads")?;
+        let summary = pool.install(|| {
+            candidates
+                .par_iter()
+                .map(|candidate| {
+                    let (record, summary) = self.examine(candidate, opts);
+                    sink(record);
+                    summary
+                })
+                .reduce(ScanSummary::default, |a, b| a + b)
+        });
+        Ok(summary)
+    }
+}
+
+/// A path the walk turned up, before anything is read from it.
+struct Candidate<'a> {
+    root: &'a Path,
+    path: PathBuf,
+    meta: Option<Metadata>,
+    kind: Kind,
+}
+
+enum Kind {
+    File,
+    Link,
+    /// Could not even be listed or measured.
+    Failed(String),
+}
+
+impl<'a> Candidate<'a> {
+    fn file(root: &'a Path, path: PathBuf, meta: Metadata) -> Self {
+        Self {
+            root,
+            path,
+            meta: Some(meta),
+            kind: Kind::File,
+        }
+    }
+
+    fn link(root: &'a Path, path: PathBuf, meta: Metadata) -> Self {
+        Self {
+            root,
+            path,
+            meta: Some(meta),
+            kind: Kind::Link,
+        }
+    }
+
+    fn failed(root: &'a Path, path: PathBuf, err: io::Error) -> Self {
+        Self {
+            root,
+            path,
+            meta: None,
+            kind: Kind::Failed(err.to_string()),
+        }
+    }
+
+    fn relative(&self) -> &Path {
+        self.path.strip_prefix(self.root).unwrap_or(&self.path)
+    }
+}
+
+enum Unhashed {
+    Changed,
+    Io(io::Error),
+}
+
+impl From<io::Error> for Unhashed {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}

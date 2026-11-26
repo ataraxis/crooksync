@@ -4,9 +4,6 @@
 //! hands the result back afterwards. The only store so far keeps an
 //! [`IdRecord`] in an extended attribute on the file itself.
 
-// Nothing calls this until the scan lands.
-#![allow(dead_code)]
-
 use std::io;
 use std::path::Path;
 
@@ -67,6 +64,7 @@ pub struct FileStat<'a> {
     pub path: &'a Path,
     /// The path below the library root, which is how a store that does not
     /// live on the files themselves tells them apart.
+    #[allow(dead_code)] // No such store exists yet.
     pub relative: &'a Path,
     pub size: u64,
     pub mtime: i64,
@@ -93,6 +91,18 @@ impl XattrStore {
         let bytes = xattr::get(path, ID_XATTR).ok()??;
         serde_json::from_slice(&bytes).ok()
     }
+
+    /// The format version of whatever is stored, read on its own because a
+    /// newer format need not have any of the other fields.
+    fn stored_version(&self, path: &Path) -> Option<u32> {
+        #[derive(Deserialize)]
+        struct Versioned {
+            v: u32,
+        }
+        let bytes = xattr::get(path, ID_XATTR).ok()??;
+        let Versioned { v } = serde_json::from_slice(&bytes).ok()?;
+        Some(v)
+    }
 }
 
 impl IdStore for XattrStore {
@@ -101,7 +111,7 @@ impl IdStore for XattrStore {
     }
 
     fn put(&self, file: &FileStat, id: &Identity) -> io::Result<bool> {
-        if self.read(file.path).is_some_and(|old| old.v > VERSION) {
+        if self.stored_version(file.path).is_some_and(|v| v > VERSION) {
             return Ok(false);
         }
         let record = IdRecord::new(file, self.sample, id);
@@ -268,6 +278,13 @@ mod tests {
         assert_eq!(store.get(&f.stat()), None, "not trusted by this version");
         assert!(!store.put(&f.stat(), &f.id).unwrap());
         assert_eq!(f.raw().unwrap(), newer);
+
+        // A newer format may share nothing with this one but the version.
+        let reshaped = r#"{"v":3,"ids":[]}"#;
+        xattr::set(&f.path, ID_XATTR, reshaped.as_bytes()).unwrap();
+        assert_eq!(store.get(&f.stat()), None);
+        assert!(!store.put(&f.stat(), &f.id).unwrap());
+        assert_eq!(f.raw().unwrap(), reshaped);
     }
 
     #[test]
