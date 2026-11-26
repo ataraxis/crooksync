@@ -200,6 +200,18 @@ fn a_path_can_stand_in_for_the_peer() {
 }
 
 #[test]
+fn a_path_library_is_named_as_typed_and_its_files_by_real_path() {
+    let trees = Trees::new();
+    let typed = format!("{}/films/../", trees.shown("theirs"));
+    let output = trees.dupes(&["local", &typed, "--json"]);
+    let stderr = text(&output.stderr);
+    let sets = files(&output.stdout);
+    assert_eq!(sets[0][1].0, typed);
+    assert_eq!(sets[0][1].1, [trees.shown("theirs/films/alien.1979.mkv")]);
+    assert!(stderr.contains(&format!("1 only in {typed}")), "{stderr}");
+}
+
+#[test]
 fn read_only_reports_the_same_and_stores_nothing() {
     let trees = Trees::new();
     let output = trees.dupes(&["local", "crook", "--read-only", "--json"]);

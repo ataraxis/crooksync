@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use serde::Serialize;
 
 use crate::identity::Identity;
-use crate::library::FileRecord;
+use crate::library::{FileRecord, ScanOutcome};
 
 /// Hex digits of the hash shown in the text report.
 const SHORT_ID: usize = 12;
@@ -37,23 +37,36 @@ impl Index {
     pub fn build(library: &str, records: Vec<FileRecord>) -> Self {
         // A hardlink's record has no identity of its own; it belongs to the
         // record with the same inode.
-        let mut inodes: HashMap<(u64, u64), (Option<Identity>, Vec<String>)> = HashMap::new();
-        for record in records {
-            let inode = inodes.entry((record.dev, record.ino)).or_default();
-            inode.0 = inode.0.or(record.id);
-            inode.1.push(record.absolute_path().display().to_string());
-        }
-
         let mut index = Self {
             library: library.to_string(),
             ..Self::default()
         };
+        let mut inodes: HashMap<(u64, u64), (Option<Identity>, Vec<String>)> = HashMap::new();
+        for record in records {
+            let failed = matches!(record.outcome, ScanOutcome::Error | ScanOutcome::Unstable);
+            // A failure with no metadata has no inode: zeros stand in for
+            // one, and say nothing about which file it was.
+            if failed && (record.dev, record.ino) == (0, 0) {
+                index.unidentified += 1;
+                continue;
+            }
+            let inode = inodes.entry((record.dev, record.ino)).or_default();
+            inode.0 = inode.0.or(record.id);
+            // A failed record's path may not be the file's real name (one
+            // that is not UTF-8 is shown lossily), so it is not listed.
+            if !failed {
+                inode.1.push(record.absolute_path().display().to_string());
+            }
+        }
+
         for (id, mut paths) in inodes.into_values() {
             let Some(id) = id else {
                 index.unidentified += 1;
                 continue;
             };
+            // Roots that overlap reach one file by the same path twice.
             paths.sort();
+            paths.dedup();
             index.files.entry(id).or_default().push(LibraryFile {
                 library: library.to_string(),
                 paths,
@@ -178,12 +191,13 @@ impl Report {
     }
 
     /// A block per identity: short identity and size, then a line per path.
+    /// Control characters in a name are escaped, so one path is one line.
     pub fn write_text(&self, out: &mut impl Write) -> io::Result<()> {
         let width = self
             .sets
             .iter()
             .flat_map(|set| &set.files)
-            .map(|file| file.library.chars().count())
+            .map(|file| ControlEscaped(&file.library).to_string().chars().count())
             .max()
             .unwrap_or(0);
         for set in &self.sets {
@@ -192,8 +206,12 @@ impl Report {
             for file in &set.files {
                 for (n, path) in file.paths.iter().enumerate() {
                     // A hardlink is listed under its file, without the name.
-                    let library = if n == 0 { file.library.as_str() } else { "" };
-                    writeln!(out, "  {library:width$}  {path}")?;
+                    let library = if n == 0 {
+                        ControlEscaped(&file.library).to_string()
+                    } else {
+                        String::new()
+                    };
+                    writeln!(out, "  {library:width$}  {}", ControlEscaped(path))?;
                 }
             }
         }
@@ -292,6 +310,23 @@ impl fmt::Display for Summary {
     }
 }
 
+/// Text on one line: control characters and backslashes are written as Rust
+/// escapes (`\n`, `\u{1b}`, `\\`), everything else as it is.
+struct ControlEscaped<'a>(&'a str);
+
+impl fmt::Display for ControlEscaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.0.chars() {
+            if c.is_control() || c == '\\' {
+                write!(f, "{}", c.escape_default())?;
+            } else {
+                write!(f, "{c}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A size for people: `512 B`, `4.7 GiB`.
 struct ByteSize(u64);
 
@@ -314,7 +349,6 @@ impl fmt::Display for ByteSize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::ScanOutcome;
 
     /// An identity that stands for some content: same `content`, same file.
     fn id(content: u8, size: u64) -> Identity {
@@ -435,6 +469,71 @@ mod tests {
             Report::within(&index).summary.to_string(),
             "local: 1 files (and 2 not identified); 0 held more than once: 0 extra files, 0 B"
         );
+    }
+
+    #[test]
+    fn failures_without_an_inode_are_counted_one_each() {
+        let index = Index::build(
+            "local",
+            vec![
+                record("locked", 0, None, ScanOutcome::Error),
+                record("locked too", 0, None, ScanOutcome::Error),
+            ],
+        );
+        let mut records = vec![
+            record("locked", 0, None, ScanOutcome::Error),
+            record("locked too", 0, None, ScanOutcome::Error),
+        ];
+        records.iter_mut().for_each(|r| r.dev = 0);
+        assert_eq!(index.unidentified, 1, "same real inode: one file");
+        assert_eq!(Index::build("local", records).unidentified, 2);
+    }
+
+    #[test]
+    fn a_failed_path_is_not_listed_under_its_inode() {
+        let index = Index::build(
+            "local",
+            vec![
+                file("a.mkv", 1, 7),
+                record("a\u{fffd}.mkv", 1, None, ScanOutcome::Error),
+                file("b.mkv", 2, 7),
+            ],
+        );
+        assert_eq!(index.unidentified, 0);
+        assert_eq!(
+            paths(&Report::within(&index)),
+            [[["/lib/a.mkv"], ["/lib/b.mkv"]]]
+        );
+    }
+
+    #[test]
+    fn a_path_reached_twice_is_listed_once() {
+        let index = Index::build(
+            "local",
+            vec![
+                file("a.mkv", 1, 7),
+                record("a.mkv", 1, None, ScanOutcome::Link),
+                record("link.mkv", 1, None, ScanOutcome::Link),
+                file("b.mkv", 2, 7),
+            ],
+        );
+        assert_eq!(
+            paths(&Report::within(&index)),
+            [[vec!["/lib/a.mkv", "/lib/link.mkv"], vec!["/lib/b.mkv"]]]
+        );
+    }
+
+    #[test]
+    fn the_text_report_keeps_one_path_on_one_line() {
+        let a = Index::build("local", vec![file("a\nb\r\\c.mkv", 1, 1)]);
+        let b = Index::build("cr\u{1b}ook", vec![file("z.mkv", 5, 1)]);
+        let mut text = Vec::new();
+        Report::between(&a, &b).write_text(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text:?}");
+        assert_eq!(lines[1], "  local        /lib/a\\nb\\r\\\\c.mkv");
+        assert_eq!(lines[2], "  cr\\u{1b}ook  /lib/z.mkv");
     }
 
     #[test]

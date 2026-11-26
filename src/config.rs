@@ -97,7 +97,8 @@ pub struct PeerConfig {
 /// folders one run will walk.
 #[derive(Debug, PartialEq)]
 pub struct LibrarySpec {
-    /// `local`, a peer's name, or the absolute path of an unnamed library.
+    /// `local`, a peer's name, or the path of an unnamed library as it was
+    /// typed.
     pub name: String,
     /// For the local library, the inbox follows the curated roots once it
     /// exists on disk.
@@ -163,10 +164,17 @@ impl Config {
                 roots: self.local.roots.iter().chain(inbox).cloned().collect(),
             }
         } else if library.contains('/') {
-            let root = std::path::absolute(library)
-                .with_context(|| format!("bad library path {library:?}"))?;
+            // Files are listed under the real path: no `..`, symlinks
+            // followed. The library itself keeps the name it was given. A
+            // folder that is not there cannot be resolved, and is refused
+            // below.
+            let root = match fs::canonicalize(library) {
+                Ok(root) => root,
+                Err(_) => std::path::absolute(library)
+                    .with_context(|| format!("bad library path {library:?}"))?,
+            };
             LibrarySpec {
-                name: root.display().to_string(),
+                name: library.to_string(),
                 roots: vec![root],
             }
         } else if let Some(peer) = self.peer.get(library) {
@@ -317,7 +325,9 @@ mod tests {
         assert_eq!(path.roots, vec![inbox.clone()]);
         let relative = config.resolve("./src").unwrap();
         assert!(relative.roots[0].is_absolute());
-        assert_eq!(relative.name, relative.roots[0].to_str().unwrap());
+        // It is named as it was typed, and walked by its real path.
+        assert_eq!(relative.name, "./src");
+        assert!(relative.roots[0].ends_with("src"));
 
         let msg = |r: Result<LibrarySpec>| format!("{:#}", r.unwrap_err());
         assert!(msg(config.resolve("gone")).contains("is not a directory"));
