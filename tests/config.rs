@@ -52,11 +52,7 @@ fn library_given_as_a_path() {
     let config = dir.path().join("config.toml");
     fs::write(&config, "[local]\nroots = [\"/\"]\n").unwrap();
 
-    // A folder stands in for a peer with no config entry, and the run then
-    // stops only because scanning does not exist yet.
-    let err = stderr(crooksync(&config).arg("dupes").arg("local").arg(dir.path()));
-    assert!(err.contains("not implemented"), "{err}");
-
+    // A path with a slash is a folder, with no config entry needed.
     let err = stderr(
         crooksync(&config)
             .arg("scan")
