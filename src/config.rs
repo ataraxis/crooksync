@@ -91,6 +91,21 @@ pub struct LocalConfig {
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
     pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub store: StoreSetting,
+}
+
+/// Where a library's identities are remembered between runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreSetting {
+    /// Extended attributes if the library can hold them, else the cache.
+    #[default]
+    Auto,
+    /// Extended attributes on the files; an error if they cannot be set.
+    Xattr,
+    /// The cache file on this machine; the library is never written to.
+    Cache,
 }
 
 /// What a library named on the command line comes down to: a label and the
@@ -103,6 +118,10 @@ pub struct LibrarySpec {
     /// For the local library, the inbox follows the curated roots once it
     /// exists on disk.
     pub roots: Vec<PathBuf>,
+    pub store: StoreSetting,
+    /// The cache file a library other than the local one would use, whether
+    /// or not it ends up using it.
+    pub cache_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -162,6 +181,8 @@ impl Config {
             LibrarySpec {
                 name: LOCAL.to_string(),
                 roots: self.local.roots.iter().chain(inbox).cloned().collect(),
+                store: StoreSetting::Xattr,
+                cache_path: None,
             }
         } else if library.contains('/') {
             // Files are listed under the real path: no `..`, symlinks
@@ -176,11 +197,16 @@ impl Config {
             LibrarySpec {
                 name: library.to_string(),
                 roots: vec![root],
+                store: StoreSetting::Auto,
+                // Folders named by path share one cache.
+                cache_path: Some(cache_path_for("_path")?),
             }
         } else if let Some(peer) = self.peer.get(library) {
             LibrarySpec {
                 name: library.to_string(),
                 roots: peer.roots.clone(),
+                store: peer.store,
+                cache_path: Some(cache_path_for(library)?),
             }
         } else {
             let mut known = vec![LOCAL];
@@ -227,6 +253,19 @@ fn default_path() -> Result<PathBuf> {
     Ok(Path::new(&home).join(".config/crooksync/config.toml"))
 }
 
+/// `<name>.sqlite` under `$XDG_STATE_HOME/crooksync`, which defaults to
+/// `~/.local/state/crooksync`.
+fn cache_path_for(name: &str) -> Result<PathBuf> {
+    let state = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let home = env::var_os("HOME").context("neither XDG_STATE_HOME nor HOME is set")?;
+            Path::new(&home).join(".local/state")
+        }
+    };
+    Ok(state.join("crooksync").join(format!("{name}.sqlite")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +288,7 @@ mod tests {
         assert_eq!(config.local.roots.len(), 5);
         assert!(config.local.inbox.is_some());
         assert_eq!(config.peer["crook"].roots.len(), 1);
+        assert_eq!(config.peer["crook"].store, StoreSetting::default());
     }
 
     #[test]
@@ -258,6 +298,21 @@ mod tests {
         assert_eq!(config.scan.jobs, defaults.jobs);
         assert_eq!(config.scan.extensions, defaults.extensions);
         assert_eq!(config.scan.ignore, defaults.ignore);
+    }
+
+    #[test]
+    fn a_peer_store_setting() {
+        let peer = |store: &str| {
+            let text = with_local("") + &format!("[peer.a]\nroots = [\"/a\"]\n{store}");
+            Config::parse(&text).map(|config| config.peer["a"].store)
+        };
+        assert_eq!(peer("").unwrap(), StoreSetting::Auto);
+        assert_eq!(peer("store = \"xattr\"").unwrap(), StoreSetting::Xattr);
+        assert_eq!(peer("store = \"cache\"").unwrap(), StoreSetting::Cache);
+        let err = format!("{:#}", peer("store = \"sqlite\"").unwrap_err());
+        assert!(err.contains("unknown variant"), "{err}");
+        // The local library has no such setting.
+        assert!(error("[local]\nroots = [\"/x\"]\nstore = \"cache\"\n").contains("unknown field"));
     }
 
     #[test]

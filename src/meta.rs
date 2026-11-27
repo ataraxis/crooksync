@@ -1,8 +1,9 @@
 //! Where a file's identity is remembered between runs.
 //!
 //! The scan asks an [`IdStore`] for a file's identity before hashing it and
-//! hands the result back afterwards. The only store so far keeps an
-//! [`IdRecord`] in an extended attribute on the file itself.
+//! hands the result back afterwards. The store here keeps an [`IdRecord`] in
+//! an extended attribute on the file itself; `cache.rs` has the other one,
+//! for files that cannot hold one.
 
 use std::io;
 use std::path::Path;
@@ -15,7 +16,7 @@ pub const ID_XATTR: &str = "user.crooksync.id";
 const SELFTEST_XATTR: &str = "user.crooksync.selftest";
 
 /// The record format this build reads and writes.
-const VERSION: u32 = 1;
+pub const VERSION: u32 = 1;
 
 /// A stored identity, with the facts it was computed from. It is valid, and
 /// the file need not be hashed again, only while those facts still hold;
@@ -46,7 +47,7 @@ impl IdRecord {
     /// The stored identity, if it is still valid: this record describes
     /// `file` as it is now, hashed with `sample` bytes at each end. `None`
     /// for a stale record.
-    pub fn cached_identity(&self, file: &FileStat, sample: u64) -> Option<Identity> {
+    pub fn identity_if_matches(&self, file: &FileStat, sample: u64) -> Option<Identity> {
         if self.v != VERSION
             || self.size != file.size
             || self.mtime != file.mtime
@@ -64,7 +65,6 @@ pub struct FileStat<'a> {
     pub path: &'a Path,
     /// The path below the library root, which is how a store that does not
     /// live on the files themselves tells them apart.
-    #[allow(dead_code)] // No such store exists yet.
     pub relative: &'a Path,
     pub size: u64,
     pub mtime: i64,
@@ -107,7 +107,7 @@ impl XattrStore {
 
 impl IdStore for XattrStore {
     fn get(&self, file: &FileStat) -> Option<Identity> {
-        self.read(file.path)?.cached_identity(file, self.sample)
+        self.read(file.path)?.identity_if_matches(file, self.sample)
     }
 
     fn put(&self, file: &FileStat, id: &Identity) -> io::Result<bool> {

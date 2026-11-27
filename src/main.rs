@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod identity;
 mod library;
@@ -133,8 +134,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 fn scan(config: &Config, library: &str, opts: &ScanOptions, json: bool) -> Result<ExitCode> {
-    let library = MountedLibrary::new(config.resolve(library)?, config)?;
-    library.check(opts)?;
+    let library = MountedLibrary::open(config.resolve(library)?, config, opts)?;
 
     let broken_pipe = AtomicBool::new(false);
     let summary = scan_library(&library, opts, &|record| {
@@ -165,7 +165,7 @@ fn dupes(
     opts: &ScanOptions,
     format: Format,
 ) -> Result<ExitCode> {
-    // Both libraries are resolved and checked before either is scanned, so
+    // Both libraries are resolved and opened before either is scanned, so
     // a missing drive is found out before the long part starts.
     let specs = std::iter::once(a)
         .chain(b)
@@ -173,9 +173,7 @@ fn dupes(
         .collect::<Result<Vec<_>>>()?;
     let mut libraries = Vec::new();
     for spec in specs {
-        let library = MountedLibrary::new(spec, config)?;
-        library.check(opts)?;
-        libraries.push(library);
+        libraries.push(MountedLibrary::open(spec, config, opts)?);
     }
 
     let mut errors = 0;

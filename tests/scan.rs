@@ -57,6 +57,7 @@ impl Tree {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::cargo_bin("crooksync").unwrap();
         cmd.env_remove("CROOKSYNC_CONFIG")
+            .env("XDG_STATE_HOME", self.path("state"))
             .arg("--config")
             .arg(self.path("config.toml"))
             .args(args);
@@ -386,10 +387,16 @@ fn an_unreadable_folder_is_an_error_and_the_rest_are_scanned() {
 }
 
 #[test]
-fn a_root_that_cannot_hold_xattrs_is_fatal_unless_read_only() {
+fn a_local_root_that_cannot_hold_xattrs_is_fatal_unless_read_only() {
     let tree = Tree::new();
-    // /proc refuses user xattrs everywhere.
-    let scan = tree.scan(&["/proc/self/"]);
+    // /proc refuses user xattrs everywhere. The local library never falls
+    // back to the cache.
+    fs::write(
+        tree.path("config.toml"),
+        "[local]\nroots = [\"/proc/self\"]\n",
+    )
+    .unwrap();
+    let scan = tree.scan(&["local"]);
     assert_eq!(scan.code, 2, "{}", scan.stderr);
     assert!(scan.records.is_empty());
     assert!(
@@ -399,8 +406,9 @@ fn a_root_that_cannot_hold_xattrs_is_fatal_unless_read_only() {
     );
     assert!(scan.stderr.contains("--read-only"), "{}", scan.stderr);
 
-    let scan = tree.scan(&["/proc/self/", "--read-only"]);
+    let scan = tree.scan(&["local", "--read-only"]);
     assert_eq!(scan.code, 0, "{}", scan.stderr);
+    assert!(!tree.path("state").exists());
 }
 
 #[test]

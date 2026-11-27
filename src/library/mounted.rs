@@ -7,13 +7,14 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use globset::GlobSet;
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use super::{FileRecord, Library, ScanOptions, ScanOutcome, ScanSummary};
-use crate::config::{Config, LibrarySpec};
+use crate::cache::CacheStore;
+use crate::config::{Config, LibrarySpec, StoreSetting};
 use crate::identity::{Identity, hash_file};
 use crate::meta::{FileStat, IdStore, XattrStore, xattr_self_test};
 
@@ -27,12 +28,15 @@ pub struct MountedLibrary {
 }
 
 impl MountedLibrary {
-    pub fn new(spec: LibrarySpec, config: &Config) -> Result<Self> {
+    /// Makes the library ready to scan with `opts`, which settles where
+    /// its identities are kept. Fails if they cannot be kept where the
+    /// config says.
+    pub fn open(spec: LibrarySpec, config: &Config, opts: &ScanOptions) -> Result<Self> {
         let sample = config.identity.sample_bytes;
         Ok(Self {
+            store: choose_store(&spec, sample, opts)?,
             name: spec.name,
             roots: spec.roots,
-            store: Box::new(XattrStore { sample }),
             sample,
             extensions: config.scan.extensions.iter().cloned().collect(),
             ignore: config.scan.ignore_set()?,
@@ -207,28 +211,6 @@ impl Library for MountedLibrary {
         &self.name
     }
 
-    fn check(&self, opts: &ScanOptions) -> Result<()> {
-        for root in &self.roots {
-            if !root.is_dir() {
-                bail!(
-                    "library {}: root {} is not a directory",
-                    self.name,
-                    root.display()
-                );
-            }
-            if !opts.read_only {
-                xattr_self_test(root).with_context(|| {
-                    format!(
-                        "library {}: {} cannot hold extended attributes, so identities cannot be stored there (use --read-only to scan without storing them)",
-                        self.name,
-                        root.display()
-                    )
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     fn scan(&self, opts: &ScanOptions, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary> {
         let candidates = self.candidates();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -246,6 +228,87 @@ impl Library for MountedLibrary {
                 .reduce(ScanSummary::default, |a, b| a + b)
         });
         Ok(summary)
+    }
+}
+
+/// Settles where a library's identities are kept. Extended attributes are
+/// tried by setting one on each root, so nothing is decided by guessing at
+/// the filesystem; that test is the only thing ever written to a library
+/// that turns out not to hold them, and it fails without writing.
+fn choose_store(spec: &LibrarySpec, sample: u64, opts: &ScanOptions) -> Result<Box<dyn IdStore>> {
+    let writable = !opts.read_only;
+    let cache = || -> Result<Box<dyn IdStore>> {
+        let path = spec
+            .cache_path
+            .as_deref()
+            .expect("only the local library has no cache");
+        Ok(Box::new(CacheStore::open(path, sample, writable)?))
+    };
+    let xattrs = || -> Box<dyn IdStore> { Box::new(XattrStore { sample }) };
+    let test = || {
+        spec.roots
+            .iter()
+            .try_for_each(|root| xattr_self_test(root).map_err(|err| (root, err)))
+    };
+
+    match spec.store {
+        StoreSetting::Cache => cache(),
+        StoreSetting::Xattr => {
+            if writable && let Err((root, err)) = test() {
+                let hint = match spec.cache_path {
+                    None => "use --read-only to scan without storing them",
+                    Some(_) => {
+                        "set store = \"auto\" or \"cache\" for this peer, or use --read-only"
+                    }
+                };
+                return Err(err).with_context(|| {
+                    format!(
+                        "library {}: {} cannot hold extended attributes, so identities cannot be stored there ({hint})",
+                        spec.name,
+                        root.display()
+                    )
+                });
+            }
+            Ok(xattrs())
+        }
+        // Read-only, the test cannot be run, so both places are looked in.
+        StoreSetting::Auto if opts.read_only => Ok(Box::new(EitherStore {
+            first: xattrs(),
+            second: cache()?,
+        })),
+        StoreSetting::Auto => match test() {
+            Ok(()) => Ok(xattrs()),
+            Err((root, err)) => {
+                let store = cache()?;
+                eprintln!(
+                    "{}: {} cannot hold extended attributes ({err}); identities are kept in {}",
+                    spec.name,
+                    root.display(),
+                    spec.cache_path
+                        .as_deref()
+                        .expect("checked by cache()")
+                        .display()
+                );
+                Ok(store)
+            }
+        },
+    }
+}
+
+/// Looks in two stores, for a read-only scan that cannot find out which one
+/// the library uses.
+struct EitherStore {
+    first: Box<dyn IdStore>,
+    second: Box<dyn IdStore>,
+}
+
+impl IdStore for EitherStore {
+    fn get(&self, file: &FileStat) -> Option<Identity> {
+        self.first.get(file).or_else(|| self.second.get(file))
+    }
+
+    fn put(&self, _: &FileStat, _: &Identity) -> io::Result<bool> {
+        Err(io::Error::other("a read-only scan stores nothing"))
     }
 }
 

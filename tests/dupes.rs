@@ -65,6 +65,7 @@ impl Trees {
         Command::cargo_bin("crooksync")
             .unwrap()
             .env_remove("CROOKSYNC_CONFIG")
+            .env("XDG_STATE_HOME", self.path("state"))
             .arg("--config")
             .arg(self.path("config.toml"))
             .arg("dupes")

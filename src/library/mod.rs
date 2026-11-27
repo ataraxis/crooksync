@@ -107,10 +107,6 @@ impl Add for ScanSummary {
 pub trait Library {
     fn name(&self) -> &str;
 
-    /// Fails unless the library can be scanned with these options: every
-    /// root is there and, unless read-only, identities can be stored.
-    fn check(&self, opts: &ScanOptions) -> Result<()>;
-
     /// Calls `sink` once per file, from several threads and in no fixed
     /// order. A file that cannot be read becomes a record, not a failure.
     fn scan(&self, opts: &ScanOptions, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary>;

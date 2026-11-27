@@ -8,6 +8,7 @@ use assert_cmd::Command;
 fn crooksync(config: &Path) -> Command {
     let mut cmd = Command::cargo_bin("crooksync").unwrap();
     cmd.env_remove("CROOKSYNC_CONFIG")
+        .env("XDG_STATE_HOME", config.with_file_name("state"))
         .arg("--config")
         .arg(config);
     cmd

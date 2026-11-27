@@ -28,5 +28,13 @@ inbox = "/volume1/homes/dux/Multimedia/Drop/crook"
 # Somebody else's library, named for the command line: `dupes local crook`.
 # A drive that is only mounted for a while needs no entry here; give its
 # path instead: `dupes local /volumeUSB2/usbshare`.
+#
+# `store` says where the peer's identities are remembered between runs:
+#   "auto"   on the files, as extended attributes, if the drive can hold
+#            them; otherwise in the cache (the default)
+#   "xattr"  on the files, and an error if the drive cannot hold them
+#   "cache"  in ~/.local/state/crooksync/<peer>.sqlite on this machine;
+#            nothing is ever written to the drive
 [peer.crook]
 roots = ["/volumeUSB1/usbshare"]
+store = "auto"
