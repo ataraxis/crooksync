@@ -16,18 +16,16 @@ ignore = ["**/@eaDir/**", "**/#recycle/**", "**/.crooksync-tmp-*"]
 # This machine's own library. On the command line it is always `local`.
 [local]
 roots = [
-  "/volume1/homes/dux/Multimedia/Movies (1080p)",
-  "/volume1/homes/dux/Multimedia/Movies (2160p)",
-  "/volume1/homes/dux/Multimedia/Movies (720p)",
-  "/volume1/homes/dux/Multimedia/Movies (SD)",
-  "/volume1/homes/dux/Multimedia/Series",
+  "/srv/library/films",
+  "/srv/library/series",
 ]
-# The only folder under Drop that is scanned; skipped until it exists.
-inbox = "/volume1/homes/dux/Multimedia/Drop/crook"
+# Optional: one more folder, scanned after the roots and skipped until it
+# exists.
+inbox = "/srv/incoming/other"
 
-# Somebody else's library, named for the command line: `dupes local crook`.
+# Somebody else's library, named for the command line: `dupes local other`.
 # A drive that is only mounted for a while needs no entry here; give its
-# path instead: `dupes local /volumeUSB2/usbshare`.
+# path instead: `dupes local /mnt/usb`.
 #
 # `store` says where the peer's identities are remembered between runs:
 #   "auto"   on the files, as extended attributes, if the drive can hold
@@ -35,6 +33,6 @@ inbox = "/volume1/homes/dux/Multimedia/Drop/crook"
 #   "xattr"  on the files, and an error if the drive cannot hold them
 #   "cache"  in ~/.local/state/crooksync/<peer>.sqlite on this machine;
 #            nothing is ever written to the drive
-[peer.crook]
-roots = ["/volumeUSB1/usbshare"]
+[peer.other]
+roots = ["/mnt/other"]
 store = "auto"

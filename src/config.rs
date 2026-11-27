@@ -285,10 +285,10 @@ mod tests {
     fn example_config_loads() {
         let config = Config::parse(EXAMPLE).unwrap();
         assert_eq!(config.identity.sample_bytes, 1_048_576);
-        assert_eq!(config.local.roots.len(), 5);
+        assert_eq!(config.local.roots.len(), 2);
         assert!(config.local.inbox.is_some());
-        assert_eq!(config.peer["crook"].roots.len(), 1);
-        assert_eq!(config.peer["crook"].store, StoreSetting::default());
+        assert_eq!(config.peer["other"].roots.len(), 1);
+        assert_eq!(config.peer["other"].store, StoreSetting::default());
     }
 
     #[test]

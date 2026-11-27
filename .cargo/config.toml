@@ -1,4 +1,5 @@
-# springbank (Synology DS423+) is x86_64. The build is static, against musl.
+# `cargo nas` makes a static x86_64 Linux binary (musl) that runs on a NAS
+# with no toolchain of its own.
 # Bundled SQLite is C, so `cargo nas` builds with cargo-zigbuild, which brings
 # a C cross-compiler: `uv tool install cargo-zigbuild`, with its `zig` on PATH.
 # Rust-only code still links with the rust-lld that ships with the toolchain.
