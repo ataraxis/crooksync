@@ -119,9 +119,9 @@ pub struct LibrarySpec {
     /// exists on disk.
     pub roots: Vec<PathBuf>,
     pub store: StoreSetting,
-    /// The cache file a library other than the local one would use, whether
-    /// or not it ends up using it.
-    pub cache_path: Option<PathBuf>,
+    /// Names the cache file a library other than the local one would use
+    /// (see `cache_path_for`), whether or not it ends up using it.
+    pub cache_name: Option<String>,
 }
 
 impl Config {
@@ -182,7 +182,7 @@ impl Config {
                 name: LOCAL.to_string(),
                 roots: self.local.roots.iter().chain(inbox).cloned().collect(),
                 store: StoreSetting::Xattr,
-                cache_path: None,
+                cache_name: None,
             }
         } else if library.contains('/') {
             // Files are listed under the real path: no `..`, symlinks
@@ -199,14 +199,14 @@ impl Config {
                 roots: vec![root],
                 store: StoreSetting::Auto,
                 // Folders named by path share one cache.
-                cache_path: Some(cache_path_for("_path")?),
+                cache_name: Some("_path".to_string()),
             }
         } else if let Some(peer) = self.peer.get(library) {
             LibrarySpec {
                 name: library.to_string(),
                 roots: peer.roots.clone(),
                 store: peer.store,
-                cache_path: Some(cache_path_for(library)?),
+                cache_name: Some(library.to_string()),
             }
         } else {
             let mut known = vec![LOCAL];
@@ -254,14 +254,20 @@ fn default_path() -> Result<PathBuf> {
 }
 
 /// `<name>.sqlite` under `$XDG_STATE_HOME/crooksync`, which defaults to
-/// `~/.local/state/crooksync`.
-fn cache_path_for(name: &str) -> Result<PathBuf> {
-    let state = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = env::var_os("HOME").context("neither XDG_STATE_HOME nor HOME is set")?;
-            Path::new(&home).join(".local/state")
-        }
+/// `~/.local/state/crooksync`. A relative `XDG_STATE_HOME` is ignored, as
+/// the XDG specification says: it would put the cache wherever the command
+/// happened to be run, which may be the drive that must not be written to.
+pub fn cache_path_for(name: &str) -> Result<PathBuf> {
+    let absolute = |var: &str| {
+        env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    let state = match absolute("XDG_STATE_HOME") {
+        Some(dir) => dir,
+        None => absolute("HOME")
+            .context("the identity cache has nowhere to go: neither XDG_STATE_HOME nor HOME is set to an absolute path")?
+            .join(".local/state"),
     };
     Ok(state.join("crooksync").join(format!("{name}.sqlite")))
 }

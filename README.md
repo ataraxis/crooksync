@@ -1,11 +1,7 @@
 # crooksync
 
-Finds the same files in two libraries, whatever they are named and wherever
-they sit in the folder tree.
-
-Each file gets an *identity*: its size plus a hash of its first and last
-mebibyte. Identities are remembered between runs, so only new or changed
-files are read again.
+A utility for syncing the best copies of works between media collections that
+may have different naming conventions, organization and curation.
 
 ## Build
 
@@ -93,6 +89,9 @@ library other than `local`, crooksync notices this and keeps the identities
 in a cache file on this machine instead, under `~/.local/state/crooksync/`
 (or `$XDG_STATE_HOME/crooksync/`). Nothing is then written to that drive. A
 peer's `store` setting in the config can force either behaviour.
+
+The cache tells drives apart by their volume ID, which it can only find on
+Linux for now. A drive with no ID is not cached; scan it with `--read-only`.
 
 With `--read-only`, nothing is written anywhere: stored identities are still
 used, but new ones are not saved.

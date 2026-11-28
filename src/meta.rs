@@ -63,9 +63,9 @@ impl IdRecord {
 #[derive(Debug, Clone, Copy)]
 pub struct FileStat<'a> {
     pub path: &'a Path,
-    /// The path below the library root, which is how a store that does not
-    /// live on the files themselves tells them apart.
-    pub relative: &'a Path,
+    /// The device the file is on, by which a store that does not live on
+    /// the files finds its volume.
+    pub dev: u64,
     pub size: u64,
     pub mtime: i64,
 }
@@ -178,7 +178,7 @@ mod tests {
         fn stat(&self) -> FileStat<'_> {
             FileStat {
                 path: &self.path,
-                relative: Path::new("film.mkv"),
+                dev: 0,
                 size: self.size,
                 mtime: self.mtime,
             }

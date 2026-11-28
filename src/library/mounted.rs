@@ -14,9 +14,10 @@ use walkdir::WalkDir;
 
 use super::{FileRecord, Library, ScanOptions, ScanOutcome, ScanSummary};
 use crate::cache::CacheStore;
-use crate::config::{Config, LibrarySpec, StoreSetting};
+use crate::config::{Config, LibrarySpec, StoreSetting, cache_path_for};
 use crate::identity::{Identity, hash_file};
 use crate::meta::{FileStat, IdStore, XattrStore, xattr_self_test};
+use crate::volume::Volume;
 
 pub struct MountedLibrary {
     name: String,
@@ -129,10 +130,9 @@ impl MountedLibrary {
             ),
             (Kind::Link, _) => self.record(candidate, ScanOutcome::Link),
             (Kind::File, Some(meta)) => {
-                let relative = candidate.relative();
                 let stat = FileStat {
                     path: &candidate.path,
-                    relative,
+                    dev: meta.dev(),
                     size: meta.len(),
                     mtime: meta.mtime(),
                 };
@@ -237,12 +237,35 @@ impl Library for MountedLibrary {
 /// that turns out not to hold them, and it fails without writing.
 fn choose_store(spec: &LibrarySpec, sample: u64, opts: &ScanOptions) -> Result<Box<dyn IdStore>> {
     let writable = !opts.read_only;
-    let cache = || -> Result<Box<dyn IdStore>> {
-        let path = spec
-            .cache_path
+    // Worked out only when the cache is used, so a library that keeps its
+    // identities on its files needs no state folder.
+    let cache_path = || {
+        let name = spec
+            .cache_name
             .as_deref()
             .expect("only the local library has no cache");
-        Ok(Box::new(CacheStore::open(path, sample, writable)?))
+        cache_path_for(name)
+    };
+    let cache = || -> Result<Box<dyn IdStore>> {
+        // The cache tells files apart by volume, so one that cannot be
+        // identified is refused before anything is hashed for nothing.
+        // Read-only, such a volume only has nothing in the cache.
+        if writable {
+            for root in &spec.roots {
+                Volume::of(root).with_context(|| {
+                    format!(
+                        "library {}: identities for {} cannot be kept in the cache, which needs to know the volume (use --read-only to scan without storing them)",
+                        spec.name,
+                        root.display()
+                    )
+                })?;
+            }
+        }
+        Ok(Box::new(CacheStore::open(
+            &cache_path()?,
+            sample,
+            writable,
+        )?))
     };
     let xattrs = || -> Box<dyn IdStore> { Box::new(XattrStore { sample }) };
     let test = || {
@@ -252,10 +275,12 @@ fn choose_store(spec: &LibrarySpec, sample: u64, opts: &ScanOptions) -> Result<B
     };
 
     match spec.store {
+        // Nothing is looked up and nothing is stored.
+        _ if opts.read_only && opts.rehash => Ok(Box::new(NoStore)),
         StoreSetting::Cache => cache(),
         StoreSetting::Xattr => {
             if writable && let Err((root, err)) = test() {
-                let hint = match spec.cache_path {
+                let hint = match spec.cache_name {
                     None => "use --read-only to scan without storing them",
                     Some(_) => {
                         "set store = \"auto\" or \"cache\" for this peer, or use --read-only"
@@ -284,10 +309,7 @@ fn choose_store(spec: &LibrarySpec, sample: u64, opts: &ScanOptions) -> Result<B
                     "{}: {} cannot hold extended attributes ({err}); identities are kept in {}",
                     spec.name,
                     root.display(),
-                    spec.cache_path
-                        .as_deref()
-                        .expect("checked by cache()")
-                        .display()
+                    cache_path()?.display()
                 );
                 Ok(store)
             }
@@ -305,6 +327,19 @@ struct EitherStore {
 impl IdStore for EitherStore {
     fn get(&self, file: &FileStat) -> Option<Identity> {
         self.first.get(file).or_else(|| self.second.get(file))
+    }
+
+    fn put(&self, _: &FileStat, _: &Identity) -> io::Result<bool> {
+        Err(io::Error::other("a read-only scan stores nothing"))
+    }
+}
+
+/// For a run that neither reads nor stores identities.
+struct NoStore;
+
+impl IdStore for NoStore {
+    fn get(&self, _: &FileStat) -> Option<Identity> {
+        None
     }
 
     fn put(&self, _: &FileStat, _: &Identity) -> io::Result<bool> {

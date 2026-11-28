@@ -4,6 +4,7 @@ mod identity;
 mod library;
 mod meta;
 mod report;
+mod volume;
 
 use std::fs::File;
 use std::io::{self, Write};

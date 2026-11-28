@@ -1,6 +1,7 @@
 //! The identity cache end to end: a peer whose files cannot hold extended
 //! attributes is scanned without anything being written to it.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +17,10 @@ const FILMS: [&str; 2] = ["Alien (1979).mkv", "Series/Show/S01E01.mkv"];
 /// A peer `crook` whose one root is `drive/`, with two films on it.
 struct Peer {
     dir: TempDir,
+    /// What the command is told about volumes, as `<id>:<mount point>`:
+    /// the temp folder's own filesystem may have no ID. `None` for a drive
+    /// whose volume cannot be identified.
+    volume: RefCell<Option<String>>,
 }
 
 impl Peer {
@@ -23,7 +28,10 @@ impl Peer {
     /// out.
     fn new(store: Option<&str>) -> Self {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let peer = Self { dir };
+        let peer = Self {
+            dir,
+            volume: RefCell::new(None),
+        };
         peer.write("drive/Alien (1979).mkv", 5000);
         peer.write("drive/Series/Show/S01E01.mkv", 1500);
         peer.configure("drive", store);
@@ -37,6 +45,28 @@ impl Peer {
             self.path(root),
         );
         fs::write(self.path("config.toml"), config).unwrap();
+        self.mount("VOL1", root);
+    }
+
+    /// Says that the volume `id` is what is mounted at `root`.
+    fn mount(&self, id: &str, root: &str) {
+        let value = format!("{id}:{}", self.path(root).display());
+        *self.volume.borrow_mut() = Some(value);
+    }
+
+    /// The command to run, with the config, state folder and volume set.
+    fn command(&self) -> Command {
+        let mut command = Command::cargo_bin("crooksync").unwrap();
+        command
+            .env_remove("CROOKSYNC_CONFIG")
+            .env_remove("CROOKSYNC_TEST_VOLUME")
+            .env("XDG_STATE_HOME", self.path("state"))
+            .arg("--config")
+            .arg(self.path("config.toml"));
+        if let Some(volume) = &*self.volume.borrow() {
+            command.env("CROOKSYNC_TEST_VOLUME", volume);
+        }
+        command
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -54,9 +84,18 @@ impl Peer {
     }
 
     /// Takes write permission off the drive's folders, which makes setting
-    /// an extended attribute on them fail as it would on exFAT.
-    fn lock_drive(&self) {
+    /// an extended attribute on them fail as it would on exFAT. Returns
+    /// false where that does not work (running as root), so the test can
+    /// be skipped.
+    #[must_use]
+    fn lock_drive(&self) -> bool {
         self.set_mode(0o555);
+        let drive = self.path("drive");
+        if xattr::set(&drive, "user.crooksync.test", b"").is_ok() {
+            xattr::remove(&drive, "user.crooksync.test").unwrap();
+            return false;
+        }
+        true
     }
 
     fn set_mode(&self, mode: u32) {
@@ -68,12 +107,8 @@ impl Peer {
     /// Runs `scan --json` and returns the outcome of each file by path,
     /// the exit code and standard error.
     fn scan(&self, args: &[&str]) -> (BTreeMap<String, String>, i32, String) {
-        let output = Command::cargo_bin("crooksync")
-            .unwrap()
-            .env_remove("CROOKSYNC_CONFIG")
-            .env("XDG_STATE_HOME", self.path("state"))
-            .arg("--config")
-            .arg(self.path("config.toml"))
+        let output = self
+            .command()
             .args(["scan", "--json"])
             .args(args)
             .output()
@@ -132,7 +167,9 @@ fn all(outcome: &str) -> BTreeMap<String, String> {
 #[test]
 fn a_drive_without_xattrs_falls_back_to_the_cache() {
     let peer = Peer::new(None);
-    peer.lock_drive();
+    if !peer.lock_drive() {
+        return; // Running as root.
+    }
     let before = peer.drive_listing("drive");
 
     let (outcomes, code, stderr) = peer.scan(&["crook"]);
@@ -172,7 +209,9 @@ fn store_cache_never_tries_the_drive() {
 #[test]
 fn store_xattr_refuses_a_drive_without_them() {
     let peer = Peer::new(Some("xattr"));
-    peer.lock_drive();
+    if !peer.lock_drive() {
+        return; // Running as root.
+    }
     let (outcomes, code, stderr) = peer.scan(&["crook"]);
     assert_eq!(code, 2, "{stderr}");
     assert!(outcomes.is_empty());
@@ -199,7 +238,9 @@ fn auto_uses_xattrs_where_they_work() {
 #[test]
 fn read_only_reads_the_cache_and_writes_nothing() {
     let peer = Peer::new(None);
-    peer.lock_drive();
+    if !peer.lock_drive() {
+        return; // Running as root.
+    }
 
     // No cache yet: everything is hashed, and none is created.
     let (outcomes, code, stderr) = peer.scan(&["crook", "--read-only"]);
@@ -214,7 +255,7 @@ fn read_only_reads_the_cache_and_writes_nothing() {
     // A file that changed is hashed, and read-only leaves its row stale.
     peer.set_mode(0o755);
     peer.write("drive/Alien (1979).mkv", 6000);
-    peer.lock_drive();
+    assert!(peer.lock_drive());
     for _ in 0..2 {
         let (outcomes, _, stderr) = peer.scan(&["crook", "--read-only"]);
         assert_eq!(outcomes["Alien (1979).mkv"], "hashed", "{stderr}");
@@ -256,7 +297,9 @@ fn the_same_files_at_another_mount_point_are_cached() {
 #[test]
 fn a_folder_given_as_a_path_uses_the_shared_cache() {
     let peer = Peer::new(None);
-    peer.lock_drive();
+    if !peer.lock_drive() {
+        return; // Running as root.
+    }
     let drive = peer.path("drive");
     let drive = drive.to_str().unwrap();
 
@@ -268,4 +311,162 @@ fn a_folder_given_as_a_path_uses_the_shared_cache() {
 
     let (outcomes, _, stderr) = peer.scan(&[drive]);
     assert_eq!(outcomes, all("cached"), "{stderr}");
+}
+
+#[test]
+fn a_read_only_rehash_does_not_open_the_cache() {
+    let peer = Peer::new(None);
+    // Not a database at all.
+    fs::create_dir_all(peer.cache("crook").parent().unwrap()).unwrap();
+    fs::write(
+        peer.cache("crook"),
+        b"not a database, and long enough to have a header",
+    )
+    .unwrap();
+
+    let (outcomes, code, stderr) = peer.scan(&["crook", "--read-only", "--rehash"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(outcomes, all("hashed"));
+    assert_eq!(stderr.matches("identity cache").count(), 0, "{stderr}");
+
+    // Without --rehash the cache is tried, found unusable, and left out.
+    let (outcomes, code, stderr) = peer.scan(&["crook", "--read-only"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(outcomes, all("hashed"));
+    assert!(stderr.contains("goes without it"), "{stderr}");
+}
+
+/// Runs a scan of `crook` with the given state-folder variables, from the
+/// drive itself.
+fn scan_with_env(peer: &Peer, xdg: Option<&str>, home: Option<&str>) -> (i32, String) {
+    let mut command = peer.command();
+    command
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("HOME")
+        .current_dir(peer.path("drive"))
+        .args(["scan", "crook"]);
+    if let Some(xdg) = xdg {
+        command.env("XDG_STATE_HOME", xdg);
+    }
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn a_library_that_holds_xattrs_needs_no_state_folder() {
+    for store in [None, Some("xattr")] {
+        let peer = Peer::new(store);
+        let (code, stderr) = scan_with_env(&peer, None, None);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    // The cache does need one.
+    let peer = Peer::new(Some("cache"));
+    let (code, stderr) = scan_with_env(&peer, None, None);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("XDG_STATE_HOME"), "{stderr}");
+}
+
+#[test]
+fn a_relative_state_folder_is_ignored() {
+    let peer = Peer::new(Some("cache"));
+    let home = peer.path("home");
+    let (code, stderr) = scan_with_env(&peer, Some("state"), home.to_str());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!peer.path("drive/state").exists());
+    assert!(home.join(".local/state/crooksync/crook.sqlite").exists());
+}
+
+/// The identity of each file by path, from `scan --json`.
+fn identities(peer: &Peer, args: &[&str]) -> BTreeMap<String, String> {
+    let output = peer
+        .command()
+        .args(["scan", "--json"])
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            let field = |name: &str| record[name].as_str().unwrap().to_string();
+            (format!("{}/{}", field("root"), field("path")), field("id"))
+        })
+        .collect()
+}
+
+#[test]
+fn two_roots_with_the_same_file_name_are_kept_apart() {
+    let peer = Peer::new(Some("cache"));
+    // Same name, size and mtime below each root; different contents.
+    fs::create_dir_all(peer.path("drive/a")).unwrap();
+    fs::create_dir_all(peer.path("drive/b")).unwrap();
+    fs::write(peer.path("drive/a/f.mkv"), b"aaaa").unwrap();
+    fs::write(peer.path("drive/b/f.mkv"), b"bbbb").unwrap();
+    let mtime = fs::metadata(peer.path("drive/a/f.mkv"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::File::open(peer.path("drive/b/f.mkv"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let config = format!(
+        "[local]\nroots = [\"/\"]\n[peer.crook]\nroots = [{:?}, {:?}]\nstore = \"cache\"\n",
+        peer.path("drive/a"),
+        peer.path("drive/b"),
+    );
+    fs::write(peer.path("config.toml"), config).unwrap();
+
+    for _ in 0..2 {
+        let ids = identities(&peer, &["crook", "--jobs", "1"]);
+        assert_eq!(ids.len(), 2);
+        let mut distinct: Vec<_> = ids.values().collect();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 2, "{ids:?}");
+    }
+}
+
+#[test]
+fn another_drive_at_the_same_mount_point_is_not_taken_for_the_first() {
+    let peer = Peer::new(Some("cache"));
+    peer.scan(&["crook"]);
+    let (outcomes, _, _) = peer.scan(&["crook"]);
+    assert_eq!(outcomes, all("cached"));
+
+    // Same paths, sizes and mtimes, but the volume is another one.
+    peer.mount("VOL2", "drive");
+    let (outcomes, code, stderr) = peer.scan(&["crook"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(outcomes, all("hashed"));
+
+    // Each drive keeps its own rows.
+    peer.mount("VOL1", "drive");
+    let (outcomes, _, _) = peer.scan(&["crook"]);
+    assert_eq!(outcomes, all("cached"));
+}
+
+#[test]
+fn a_volume_without_an_id_is_refused_for_the_cache() {
+    let peer = Peer::new(Some("cache"));
+    *peer.volume.borrow_mut() = None;
+    // A real ID would make this pass; the temp folder may well have one.
+    if peer.scan(&["crook"]).1 == 0 {
+        return;
+    }
+    let (_, code, stderr) = peer.scan(&["crook"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("volume"), "{stderr}");
+    assert!(!peer.path("state").exists());
+
+    // Read-only, nothing would be stored anyway.
+    let (outcomes, code, stderr) = peer.scan(&["crook", "--read-only"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(outcomes, all("hashed"));
 }
