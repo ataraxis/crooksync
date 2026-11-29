@@ -109,5 +109,5 @@ pub trait Library {
 
     /// Calls `sink` once per file, from several threads and in no fixed
     /// order. A file that cannot be read becomes a record, not a failure.
-    fn scan(&self, opts: &ScanOptions, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary>;
+    fn scan(&self, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary>;
 }

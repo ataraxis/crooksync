@@ -22,6 +22,7 @@ use crate::volume::Volume;
 pub struct MountedLibrary {
     name: String,
     roots: Vec<PathBuf>,
+    opts: ScanOptions,
     store: Box<dyn IdStore>,
     sample: u64,
     extensions: HashSet<String>,
@@ -32,10 +33,11 @@ impl MountedLibrary {
     /// Makes the library ready to scan with `opts`, which settles where
     /// its identities are kept. Fails if they cannot be kept where the
     /// config says.
-    pub fn open(spec: LibrarySpec, config: &Config, opts: &ScanOptions) -> Result<Self> {
+    pub fn open(spec: LibrarySpec, config: &Config, opts: ScanOptions) -> Result<Self> {
         let sample = config.identity.sample_bytes;
         Ok(Self {
-            store: choose_store(&spec, sample, opts)?,
+            store: choose_store(&spec, sample, &opts)?,
+            opts,
             name: spec.name,
             roots: spec.roots,
             sample,
@@ -112,7 +114,7 @@ impl MountedLibrary {
 
     /// Turns one candidate into its record, hashing the file if nothing
     /// valid is stored for it.
-    fn examine(&self, candidate: &Candidate, opts: &ScanOptions) -> (FileRecord, ScanSummary) {
+    fn examine(&self, candidate: &Candidate) -> (FileRecord, ScanSummary) {
         let mut summary = ScanSummary::default();
         let failed = |outcome, message: String| FileRecord {
             error: Some(message),
@@ -136,7 +138,7 @@ impl MountedLibrary {
                     size: meta.len(),
                     mtime: meta.mtime(),
                 };
-                let stored = if opts.rehash {
+                let stored = if self.opts.rehash {
                     None
                 } else {
                     self.store.get(&stat)
@@ -148,7 +150,7 @@ impl MountedLibrary {
                     },
                     None => match self.hash(&stat, meta) {
                         Ok(id) => {
-                            if !opts.read_only
+                            if !self.opts.read_only
                                 && let Err(err) = self.store.put(&stat, &id)
                             {
                                 summary.store_failures += 1;
@@ -211,17 +213,17 @@ impl Library for MountedLibrary {
         &self.name
     }
 
-    fn scan(&self, opts: &ScanOptions, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary> {
+    fn scan(&self, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary> {
         let candidates = self.candidates();
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(opts.jobs)
+            .num_threads(self.opts.jobs)
             .build()
             .context("cannot start the scan threads")?;
         let summary = pool.install(|| {
             candidates
                 .par_iter()
                 .map(|candidate| {
-                    let (record, summary) = self.examine(candidate, opts);
+                    let (record, summary) = self.examine(candidate);
                     sink(record);
                     summary
                 })

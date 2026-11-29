@@ -112,7 +112,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             json,
             rehash,
             common,
-        } => scan(&config, library, &options(common, *rehash), *json),
+        } => scan(&config, library, options(common, *rehash), *json),
         Command::Dupes {
             a,
             b,
@@ -125,7 +125,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 (_, true) => Format::Json,
                 _ => Format::Text,
             };
-            dupes(&config, a, b.as_deref(), &options(common, false), format)
+            dupes(&config, a, b.as_deref(), options(common, false), format)
         }
         Command::Id { files } => {
             print_identities(files, config.identity.sample_bytes)?;
@@ -134,11 +134,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-fn scan(config: &Config, library: &str, opts: &ScanOptions, json: bool) -> Result<ExitCode> {
+fn scan(config: &Config, library: &str, opts: ScanOptions, json: bool) -> Result<ExitCode> {
     let library = MountedLibrary::open(config.resolve(library)?, config, opts)?;
 
     let broken_pipe = AtomicBool::new(false);
-    let summary = scan_library(&library, opts, &|record| {
+    let summary = scan_library(&library, &|record| {
         if json {
             let line = serde_json::to_string(&record).expect("a record is plain JSON");
             // One locked write per record keeps lines from interleaving.
@@ -163,7 +163,7 @@ fn dupes(
     config: &Config,
     a: &str,
     b: Option<&str>,
-    opts: &ScanOptions,
+    opts: ScanOptions,
     format: Format,
 ) -> Result<ExitCode> {
     // Both libraries are resolved and opened before either is scanned, so
@@ -181,7 +181,7 @@ fn dupes(
     let mut indexes = Vec::new();
     for library in &libraries {
         let records = Mutex::new(Vec::new());
-        let summary = scan_library(library, opts, &|record| {
+        let summary = scan_library(library, &|record| {
             records.lock().expect("no sink panics").push(record);
         })?;
         errors += summary.errors;
@@ -209,13 +209,9 @@ fn dupes(
 
 /// Scans one library, reporting files that could not be identified and then
 /// the totals on standard error. Every record also goes to `sink`.
-fn scan_library(
-    library: &dyn Library,
-    opts: &ScanOptions,
-    sink: &(dyn Fn(FileRecord) + Sync),
-) -> Result<ScanSummary> {
+fn scan_library(library: &dyn Library, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary> {
     let started = Instant::now();
-    let summary = library.scan(opts, &|record: FileRecord| {
+    let summary = library.scan(&|record: FileRecord| {
         if matches!(record.outcome, ScanOutcome::Error | ScanOutcome::Unstable) {
             let reason = record.error.as_deref().unwrap_or("unknown");
             eprintln!("crooksync: {}: {reason}", record.absolute_path().display());
