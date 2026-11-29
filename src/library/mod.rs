@@ -33,6 +33,13 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.outcome,
+            ScanOutcome::Error { .. } | ScanOutcome::Unstable { .. }
+        )
+    }
+
     /// Where the file is, on the machine that scanned it. For a record that
     /// came from another machine this is a path there: something to show or
     /// send back, not to open.

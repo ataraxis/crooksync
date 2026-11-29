@@ -20,7 +20,7 @@ use clap::{Args, Parser, Subcommand};
 use config::Config;
 use library::mounted::MountedLibrary;
 use library::{FileRecord, Library, ScanOptions, ScanOutcome, ScanSummary};
-use report::{Index, Report};
+use report::{IndexBuilder, Report};
 
 /// Sync the best copies of works between media collections.
 #[derive(Parser)]
@@ -180,13 +180,13 @@ fn dupes(
     let mut errors = 0;
     let mut indexes = Vec::new();
     for library in &libraries {
-        let records = Mutex::new(Vec::new());
+        let builder = Mutex::new(IndexBuilder::default());
         let summary = scan_library(library, &|record| {
-            records.lock().expect("no sink panics").push(record);
+            builder.lock().expect("no sink panics").observe(record);
         })?;
         errors += summary.errors;
-        let records = records.into_inner().expect("no sink panics");
-        indexes.push(Index::build(library.name(), records));
+        let builder = builder.into_inner().expect("no sink panics");
+        indexes.push(builder.finish(library.name()));
     }
 
     let report = match indexes.as_slice() {

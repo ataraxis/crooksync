@@ -25,7 +25,7 @@ pub struct LibraryFile {
 }
 
 /// The identified files of one library, by identity.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Index {
     library: String,
     files: HashMap<Identity, Vec<LibraryFile>>,
@@ -33,42 +33,52 @@ pub struct Index {
     unidentified: u64,
 }
 
-impl Index {
-    pub fn build(library: &str, records: Vec<FileRecord>) -> Self {
-        // A hardlink's record has no identity of its own; it belongs to the
-        // record with the same inode.
-        let mut index = Self {
-            library: library.to_string(),
-            ..Self::default()
-        };
-        let mut inodes: HashMap<(u64, u64), (Option<Identity>, Vec<String>)> = HashMap::new();
-        for record in records {
-            let key = (record.dev, record.ino);
-            let failed = matches!(
-                record.outcome,
-                ScanOutcome::Error { .. } | ScanOutcome::Unstable { .. }
-            );
-            // Without an inode, each failure must be counted individually.
-            if failed && key == (0, 0) {
-                index.unidentified += 1;
-                continue;
-            }
-            let (identity, paths) = inodes.entry(key).or_default();
-            if let ScanOutcome::Hashed { id } | ScanOutcome::Cached { id } = record.outcome {
-                identity.get_or_insert(id);
-            }
-            // A failed path may have been rendered lossily.
-            if !failed {
-                paths.push(record.absolute_path().display().to_string());
-            }
-        }
+/// Groups the paths seen during one scan by inode. A hardlink can arrive
+/// before the record that supplies its identity.
+#[derive(Default)]
+pub struct IndexBuilder {
+    inodes: HashMap<(u64, u64), InodeEntry>,
+    failures_without_inode: u64,
+}
 
-        for (id, mut paths) in inodes.into_values() {
-            let Some(id) = id else {
+#[derive(Default)]
+struct InodeEntry {
+    identity: Option<Identity>,
+    paths: Vec<String>,
+}
+
+impl IndexBuilder {
+    pub fn observe(&mut self, record: FileRecord) {
+        let key = (record.dev, record.ino);
+        if record.failed() && key == (0, 0) {
+            self.failures_without_inode += 1;
+            return;
+        }
+        let inode = self.inodes.entry(key).or_default();
+        if let ScanOutcome::Hashed { id } | ScanOutcome::Cached { id } = record.outcome {
+            inode.identity.get_or_insert(id);
+        }
+        // A failed path may have been rendered lossily.
+        if !record.failed() {
+            inode
+                .paths
+                .push(record.absolute_path().display().to_string());
+        }
+    }
+
+    pub fn finish(self, library: &str) -> Index {
+        let mut index = Index {
+            library: library.to_string(),
+            unidentified: self.failures_without_inode,
+            files: HashMap::new(),
+        };
+        for inode in self.inodes.into_values() {
+            let Some(id) = inode.identity else {
                 index.unidentified += 1;
                 continue;
             };
             // Roots that overlap reach one file by the same path twice.
+            let mut paths = inode.paths;
             paths.sort();
             paths.dedup();
             index.files.entry(id).or_default().push(LibraryFile {
@@ -81,7 +91,9 @@ impl Index {
         }
         index
     }
+}
 
+impl Index {
     fn file_count(&self) -> u64 {
         self.files.values().map(|files| files.len() as u64).sum()
     }
@@ -396,6 +408,14 @@ mod tests {
         )
     }
 
+    fn build_index(library: &str, records: Vec<FileRecord>) -> Index {
+        let mut builder = IndexBuilder::default();
+        for record in records {
+            builder.observe(record);
+        }
+        builder.finish(library)
+    }
+
     fn paths(report: &Report) -> Vec<Vec<Vec<&str>>> {
         report
             .sets
@@ -411,7 +431,7 @@ mod tests {
 
     #[test]
     fn within_lists_identities_held_by_more_than_one_file() {
-        let index = Index::build(
+        let index = build_index(
             "local",
             vec![
                 file("b.mkv", 2, 7),
@@ -433,11 +453,11 @@ mod tests {
             record("link.mkv", 1, ScanOutcome::Link),
             file("a.mkv", 1, 7),
         ];
-        let index = Index::build("local", records.clone());
+        let index = build_index("local", records.clone());
         assert_eq!(index.file_count(), 1);
         assert!(Report::within(&index).sets.is_empty());
 
-        let other = Index::build("crook", vec![file("z.mkv", 9, 7)]);
+        let other = build_index("crook", vec![file("z.mkv", 9, 7)]);
         let report = Report::between(&index, &other);
         assert_eq!(
             paths(&report),
@@ -447,7 +467,7 @@ mod tests {
 
     #[test]
     fn between_lists_only_what_both_sides_hold() {
-        let a = Index::build(
+        let a = build_index(
             "local",
             vec![
                 file("shared.mkv", 1, 1),
@@ -455,7 +475,7 @@ mod tests {
                 file("mine too.mkv", 3, 2),
             ],
         );
-        let b = Index::build(
+        let b = build_index(
             "crook",
             vec![file("theirs.mkv", 1, 3), file("renamed.mkv", 2, 1)],
         );
@@ -474,7 +494,7 @@ mod tests {
 
     #[test]
     fn files_without_an_identity_are_counted_apart() {
-        let index = Index::build(
+        let index = build_index(
             "local",
             vec![
                 file("a.mkv", 1, 1),
@@ -497,19 +517,19 @@ mod tests {
 
     #[test]
     fn failures_without_an_inode_are_counted_one_each() {
-        let index = Index::build(
+        let index = build_index(
             "local",
             vec![unreadable("locked", 0), unreadable("locked too", 0)],
         );
         let mut records = vec![unreadable("locked", 0), unreadable("locked too", 0)];
         records.iter_mut().for_each(|r| r.dev = 0);
         assert_eq!(index.unidentified, 1, "same real inode: one file");
-        assert_eq!(Index::build("local", records).unidentified, 2);
+        assert_eq!(build_index("local", records).unidentified, 2);
     }
 
     #[test]
     fn a_failed_path_is_not_listed_under_its_inode() {
-        let index = Index::build(
+        let index = build_index(
             "local",
             vec![
                 file("a.mkv", 1, 7),
@@ -526,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_path_reached_twice_is_listed_once() {
-        let index = Index::build(
+        let index = build_index(
             "local",
             vec![
                 file("a.mkv", 1, 7),
@@ -543,8 +563,8 @@ mod tests {
 
     #[test]
     fn the_text_report_keeps_one_path_on_one_line() {
-        let a = Index::build("local", vec![file("a\nb\r\\c.mkv", 1, 1)]);
-        let b = Index::build("cr\u{1b}ook", vec![file("z.mkv", 5, 1)]);
+        let a = build_index("local", vec![file("a\nb\r\\c.mkv", 1, 1)]);
+        let b = build_index("cr\u{1b}ook", vec![file("z.mkv", 5, 1)]);
         let mut text = Vec::new();
         Report::between(&a, &b).write_text(&mut text).unwrap();
         let text = String::from_utf8(text).unwrap();
@@ -556,14 +576,14 @@ mod tests {
 
     #[test]
     fn the_three_formats() {
-        let a = Index::build(
+        let a = build_index(
             "local",
             vec![
                 file("a, b.mkv", 1, 1),
                 record("link.mkv", 1, ScanOutcome::Link),
             ],
         );
-        let b = Index::build("crook", vec![file("z.mkv", 5, 1)]);
+        let b = build_index("crook", vec![file("z.mkv", 5, 1)]);
         let report = Report::between(&a, &b);
         let id = id(1, 1000);
         let hex = id.hash.to_hex();
