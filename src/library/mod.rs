@@ -28,12 +28,8 @@ pub struct FileRecord {
     pub mtime: i64,
     pub dev: u64,
     pub ino: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<Identity>,
+    #[serde(flatten)]
     pub outcome: ScanOutcome,
-    /// Why, for `error` and `unstable`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 impl FileRecord {
@@ -46,20 +42,20 @@ impl FileRecord {
 }
 
 /// How the scan dealt with one file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
 pub enum ScanOutcome {
     /// The stored identity was still valid; the file was not read.
-    Cached,
+    Cached { id: Identity },
     /// Hashed in this run.
-    Hashed,
+    Hashed { id: Identity },
     /// Another path to an inode already reported. No identity of its own:
     /// it is joined to the other record by `dev` and `ino`.
     Link,
     /// Changed while it was being hashed. No identity.
-    Unstable,
+    Unstable { error: String },
     /// Could not be read. No identity.
-    Error,
+    Error { error: String },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +80,16 @@ pub struct ScanSummary {
 }
 
 impl ScanSummary {
+    fn increment_for(&mut self, outcome: &ScanOutcome) {
+        match outcome {
+            ScanOutcome::Cached { .. } => self.cached += 1,
+            ScanOutcome::Hashed { .. } => self.hashed += 1,
+            ScanOutcome::Link => self.links += 1,
+            ScanOutcome::Unstable { .. } => self.unstable += 1,
+            ScanOutcome::Error { .. } => self.errors += 1,
+        }
+    }
+
     pub fn files(&self) -> u64 {
         self.cached + self.hashed + self.links + self.unstable + self.errors
     }
@@ -110,4 +116,36 @@ pub trait Library {
     /// Calls `sink` once per file, from several threads and in no fixed
     /// order. A file that cannot be read becomes a record, not a failure.
     fn scan(&self, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scan_records_round_trip_in_the_v1_format() {
+        let id = Identity {
+            size: 1,
+            hash: blake3::hash(b"x"),
+        }
+        .to_string();
+        for fields in [
+            json!({"outcome": "cached", "id": id}),
+            json!({"outcome": "hashed", "id": id}),
+            json!({"outcome": "link"}),
+            json!({"outcome": "unstable", "error": "file changed"}),
+            json!({"outcome": "error", "error": "permission denied"}),
+        ] {
+            let mut expected = json!({
+                "v": 1, "library": "local", "root": "/films", "path": "x.mkv",
+                "size": 1, "mtime": 5, "dev": 2, "ino": 3
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                expected[key] = value.clone();
+            }
+            let record: FileRecord = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(record).unwrap(), expected);
+        }
+    }
 }

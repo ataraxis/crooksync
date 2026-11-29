@@ -73,20 +73,20 @@ impl MountedLibrary {
                             continue;
                         }
                         let path = entry.path().to_path_buf();
-                        match entry.metadata() {
+                        let kind = match entry.metadata() {
                             Ok(meta) if meta.len() == 0 => continue,
-                            Ok(meta) if !seen.insert((meta.dev(), meta.ino())) => {
-                                Candidate::link(root, path, meta)
-                            }
-                            Ok(meta) => Candidate::file(root, path, meta),
-                            Err(err) => Candidate::failed(root, path, err.into()),
-                        }
+                            Ok(meta) if !seen.insert((meta.dev(), meta.ino())) => Kind::Link(meta),
+                            Ok(meta) => Kind::File(meta),
+                            Err(err) => Kind::Failed(io::Error::from(err).to_string()),
+                        };
+                        Candidate { root, path, kind }
                     }
                     // A folder that could not be listed, most often.
-                    Err(err) => {
-                        let path = err.path().unwrap_or(root).to_path_buf();
-                        Candidate::failed(root, path, err.into())
-                    }
+                    Err(err) => Candidate {
+                        root,
+                        path: err.path().unwrap_or(root).to_path_buf(),
+                        kind: Kind::Failed(io::Error::from(err).to_string()),
+                    },
                 };
                 found.push(candidate);
             }
@@ -94,10 +94,31 @@ impl MountedLibrary {
         found
     }
 
-    fn record(&self, candidate: &Candidate, outcome: ScanOutcome) -> FileRecord {
-        let relative = candidate.relative();
-        let meta = candidate.meta.as_ref();
-        FileRecord {
+    /// Turns one candidate into its record, hashing the file if nothing
+    /// valid is stored for it.
+    fn examine(&self, candidate: &Candidate) -> (FileRecord, ScanSummary) {
+        let relative = candidate
+            .path
+            .strip_prefix(candidate.root)
+            .unwrap_or(&candidate.path);
+        let mut summary = ScanSummary::default();
+        let outcome = match &candidate.kind {
+            Kind::Failed(error) => ScanOutcome::Error {
+                error: error.clone(),
+            },
+            // The JSON record needs a path that can be represented as text.
+            _ if relative.to_str().is_none() => ScanOutcome::Error {
+                error: "file name is not valid UTF-8".to_string(),
+            },
+            Kind::Link(_) => ScanOutcome::Link,
+            Kind::File(meta) => self.identify(&candidate.path, meta, &mut summary),
+        };
+        summary.increment_for(&outcome);
+        let meta = match &candidate.kind {
+            Kind::File(meta) | Kind::Link(meta) => Some(meta),
+            Kind::Failed(_) => None,
+        };
+        let record = FileRecord {
             v: 1,
             library: self.name.clone(),
             root: candidate.root.display().to_string(),
@@ -106,82 +127,43 @@ impl MountedLibrary {
             mtime: meta.map_or(0, MetadataExt::mtime),
             dev: meta.map_or(0, MetadataExt::dev),
             ino: meta.map_or(0, MetadataExt::ino),
-            id: None,
             outcome,
-            error: None,
-        }
+        };
+        (record, summary)
     }
 
-    /// Turns one candidate into its record, hashing the file if nothing
-    /// valid is stored for it.
-    fn examine(&self, candidate: &Candidate) -> (FileRecord, ScanSummary) {
-        let mut summary = ScanSummary::default();
-        let failed = |outcome, message: String| FileRecord {
-            error: Some(message),
-            ..self.record(candidate, outcome)
+    fn identify(&self, path: &Path, meta: &Metadata, summary: &mut ScanSummary) -> ScanOutcome {
+        let stat = FileStat {
+            path,
+            dev: meta.dev(),
+            size: meta.len(),
+            mtime: meta.mtime(),
         };
-
-        let record = match (&candidate.kind, &candidate.meta) {
-            (Kind::Failed(message), _) => failed(ScanOutcome::Error, message.clone()),
-            (_, None) => failed(ScanOutcome::Error, "no metadata".to_string()),
-            // A record's path is text. Lossy conversion would name a file
-            // that does not exist, so such a file is reported, not scanned.
-            _ if candidate.relative().to_str().is_none() => failed(
-                ScanOutcome::Error,
-                "file name is not valid UTF-8".to_string(),
-            ),
-            (Kind::Link, _) => self.record(candidate, ScanOutcome::Link),
-            (Kind::File, Some(meta)) => {
-                let stat = FileStat {
-                    path: &candidate.path,
-                    dev: meta.dev(),
-                    size: meta.len(),
-                    mtime: meta.mtime(),
-                };
-                let stored = if self.opts.rehash {
-                    None
-                } else {
-                    self.store.get(&stat)
-                };
-                match stored {
-                    Some(id) => FileRecord {
-                        id: Some(id),
-                        ..self.record(candidate, ScanOutcome::Cached)
-                    },
-                    None => match self.hash(&stat, meta) {
-                        Ok(id) => {
-                            if !self.opts.read_only
-                                && let Err(err) = self.store.put(&stat, &id)
-                            {
-                                summary.store_failures += 1;
-                                eprintln!(
-                                    "crooksync: warning: cannot store the identity of {}: {err}",
-                                    candidate.path.display()
-                                );
-                            }
-                            FileRecord {
-                                id: Some(id),
-                                ..self.record(candidate, ScanOutcome::Hashed)
-                            }
-                        }
-                        Err(Unhashed::Changed) => failed(
-                            ScanOutcome::Unstable,
-                            "size or mtime changed while hashing".to_string(),
-                        ),
-                        Err(Unhashed::Io(err)) => failed(ScanOutcome::Error, err.to_string()),
-                    },
-                }
-            }
-        };
-
-        match record.outcome {
-            ScanOutcome::Cached => summary.cached += 1,
-            ScanOutcome::Hashed => summary.hashed += 1,
-            ScanOutcome::Link => summary.links += 1,
-            ScanOutcome::Unstable => summary.unstable += 1,
-            ScanOutcome::Error => summary.errors += 1,
+        if !self.opts.rehash
+            && let Some(id) = self.store.get(&stat)
+        {
+            return ScanOutcome::Cached { id };
         }
-        (record, summary)
+        match self.hash(&stat, meta) {
+            Ok(id) => {
+                if !self.opts.read_only
+                    && let Err(err) = self.store.put(&stat, &id)
+                {
+                    summary.store_failures += 1;
+                    eprintln!(
+                        "crooksync: warning: cannot store the identity of {}: {err}",
+                        path.display()
+                    );
+                }
+                ScanOutcome::Hashed { id }
+            }
+            Err(Unhashed::Changed) => ScanOutcome::Unstable {
+                error: "size or mtime changed while hashing".to_string(),
+            },
+            Err(Unhashed::Io(err)) => ScanOutcome::Error {
+                error: err.to_string(),
+            },
+        }
     }
 
     /// Hashes a file, then checks it is still the file that was measured
@@ -353,48 +335,14 @@ impl IdStore for NoStore {
 struct Candidate<'a> {
     root: &'a Path,
     path: PathBuf,
-    meta: Option<Metadata>,
     kind: Kind,
 }
 
 enum Kind {
-    File,
-    Link,
+    File(Metadata),
+    Link(Metadata),
     /// Could not even be listed or measured.
     Failed(String),
-}
-
-impl<'a> Candidate<'a> {
-    fn file(root: &'a Path, path: PathBuf, meta: Metadata) -> Self {
-        Self {
-            root,
-            path,
-            meta: Some(meta),
-            kind: Kind::File,
-        }
-    }
-
-    fn link(root: &'a Path, path: PathBuf, meta: Metadata) -> Self {
-        Self {
-            root,
-            path,
-            meta: Some(meta),
-            kind: Kind::Link,
-        }
-    }
-
-    fn failed(root: &'a Path, path: PathBuf, err: io::Error) -> Self {
-        Self {
-            root,
-            path,
-            meta: None,
-            kind: Kind::Failed(err.to_string()),
-        }
-    }
-
-    fn relative(&self) -> &Path {
-        self.path.strip_prefix(self.root).unwrap_or(&self.path)
-    }
 }
 
 enum Unhashed {

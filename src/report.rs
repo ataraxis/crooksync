@@ -43,19 +43,23 @@ impl Index {
         };
         let mut inodes: HashMap<(u64, u64), (Option<Identity>, Vec<String>)> = HashMap::new();
         for record in records {
-            let failed = matches!(record.outcome, ScanOutcome::Error | ScanOutcome::Unstable);
-            // A failure with no metadata has no inode: zeros stand in for
-            // one, and say nothing about which file it was.
-            if failed && (record.dev, record.ino) == (0, 0) {
+            let key = (record.dev, record.ino);
+            let failed = matches!(
+                record.outcome,
+                ScanOutcome::Error { .. } | ScanOutcome::Unstable { .. }
+            );
+            // Without an inode, each failure must be counted individually.
+            if failed && key == (0, 0) {
                 index.unidentified += 1;
                 continue;
             }
-            let inode = inodes.entry((record.dev, record.ino)).or_default();
-            inode.0 = inode.0.or(record.id);
-            // A failed record's path may not be the file's real name (one
-            // that is not UTF-8 is shown lossily), so it is not listed.
+            let (identity, paths) = inodes.entry(key).or_default();
+            if let ScanOutcome::Hashed { id } | ScanOutcome::Cached { id } = record.outcome {
+                identity.get_or_insert(id);
+            }
+            // A failed path may have been rendered lossily.
             if !failed {
-                inode.1.push(record.absolute_path().display().to_string());
+                paths.push(record.absolute_path().display().to_string());
             }
         }
 
@@ -358,24 +362,38 @@ mod tests {
         }
     }
 
-    fn record(path: &str, ino: u64, id: Option<Identity>, outcome: ScanOutcome) -> FileRecord {
+    fn record(path: &str, ino: u64, outcome: ScanOutcome) -> FileRecord {
         FileRecord {
             v: 1,
             library: "x".into(),
             root: "/lib".into(),
             path: path.into(),
-            size: id.map_or(0, |id| id.size),
+            size: 1000,
             mtime: 0,
             dev: 1,
             ino,
-            id,
             outcome,
-            error: None,
         }
     }
 
     fn file(path: &str, ino: u64, content: u8) -> FileRecord {
-        record(path, ino, Some(id(content, 1000)), ScanOutcome::Hashed)
+        record(
+            path,
+            ino,
+            ScanOutcome::Hashed {
+                id: id(content, 1000),
+            },
+        )
+    }
+
+    fn unreadable(path: &str, ino: u64) -> FileRecord {
+        record(
+            path,
+            ino,
+            ScanOutcome::Error {
+                error: "unreadable".into(),
+            },
+        )
     }
 
     fn paths(report: &Report) -> Vec<Vec<Vec<&str>>> {
@@ -412,7 +430,7 @@ mod tests {
     #[test]
     fn a_hardlink_is_one_file_with_two_paths_and_not_a_duplicate() {
         let records = vec![
-            record("link.mkv", 1, None, ScanOutcome::Link),
+            record("link.mkv", 1, ScanOutcome::Link),
             file("a.mkv", 1, 7),
         ];
         let index = Index::build("local", records.clone());
@@ -460,8 +478,14 @@ mod tests {
             "local",
             vec![
                 file("a.mkv", 1, 1),
-                record("bad.mkv", 2, None, ScanOutcome::Error),
-                record("busy.mkv", 3, None, ScanOutcome::Unstable),
+                unreadable("bad.mkv", 2),
+                record(
+                    "busy.mkv",
+                    3,
+                    ScanOutcome::Unstable {
+                        error: "changed".into(),
+                    },
+                ),
             ],
         );
         assert_eq!(index.file_count(), 1);
@@ -475,15 +499,9 @@ mod tests {
     fn failures_without_an_inode_are_counted_one_each() {
         let index = Index::build(
             "local",
-            vec![
-                record("locked", 0, None, ScanOutcome::Error),
-                record("locked too", 0, None, ScanOutcome::Error),
-            ],
+            vec![unreadable("locked", 0), unreadable("locked too", 0)],
         );
-        let mut records = vec![
-            record("locked", 0, None, ScanOutcome::Error),
-            record("locked too", 0, None, ScanOutcome::Error),
-        ];
+        let mut records = vec![unreadable("locked", 0), unreadable("locked too", 0)];
         records.iter_mut().for_each(|r| r.dev = 0);
         assert_eq!(index.unidentified, 1, "same real inode: one file");
         assert_eq!(Index::build("local", records).unidentified, 2);
@@ -495,7 +513,7 @@ mod tests {
             "local",
             vec![
                 file("a.mkv", 1, 7),
-                record("a\u{fffd}.mkv", 1, None, ScanOutcome::Error),
+                unreadable("a\u{fffd}.mkv", 1),
                 file("b.mkv", 2, 7),
             ],
         );
@@ -512,8 +530,8 @@ mod tests {
             "local",
             vec![
                 file("a.mkv", 1, 7),
-                record("a.mkv", 1, None, ScanOutcome::Link),
-                record("link.mkv", 1, None, ScanOutcome::Link),
+                record("a.mkv", 1, ScanOutcome::Link),
+                record("link.mkv", 1, ScanOutcome::Link),
                 file("b.mkv", 2, 7),
             ],
         );
@@ -542,7 +560,7 @@ mod tests {
             "local",
             vec![
                 file("a, b.mkv", 1, 1),
-                record("link.mkv", 1, None, ScanOutcome::Link),
+                record("link.mkv", 1, ScanOutcome::Link),
             ],
         );
         let b = Index::build("crook", vec![file("z.mkv", 5, 1)]);

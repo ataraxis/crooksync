@@ -212,9 +212,8 @@ fn dupes(
 fn scan_library(library: &dyn Library, sink: &(dyn Fn(FileRecord) + Sync)) -> Result<ScanSummary> {
     let started = Instant::now();
     let summary = library.scan(&|record: FileRecord| {
-        if matches!(record.outcome, ScanOutcome::Error | ScanOutcome::Unstable) {
-            let reason = record.error.as_deref().unwrap_or("unknown");
-            eprintln!("crooksync: {}: {reason}", record.absolute_path().display());
+        if let ScanOutcome::Error { error } | ScanOutcome::Unstable { error } = &record.outcome {
+            eprintln!("crooksync: {}: {error}", record.absolute_path().display());
         }
         sink(record);
     })?;
